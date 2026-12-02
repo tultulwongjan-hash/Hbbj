@@ -1,0 +1,447 @@
+-- huntpunch.lua (v6) — glide/walk/snap to a chosen player (or nearest), punch, press G, fly menu. Not tested in any game.
+-- PunchMode "tool":  tool:Activate() on the equipped tool.
+-- PunchMode "click": mouse click at screen center via VirtualInputManager (released immediately).
+pcall(function() shared.StopHunt() end)
+
+local Players = game:GetService("Players")
+local VIM = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+
+local CONFIG = {
+    PunchMode     = "click", -- "click" or "tool"
+    Mode          = "glide", -- "glide": step toward the target every LoopInterval; "walk": real walking; "snap": set CFrame directly
+    TeleportSpeed = 60,      -- studs/s while gliding (game walk speed is usually 16; higher = more likely to be flagged)
+    LoopInterval  = 0.05,    -- seconds between glide steps (bigger = more "tick tick" jumps)
+    WalkSpeed     = 0,       -- walk mode only: studs/s while hunting; 0 = leave the game's value alone
+    SearchRadius  = 500,     -- studs; applies to auto-nearest mode only
+    AttackRange   = 6,       -- studs between root parts to count as "in range" (tune per game)
+    StandOff      = 3,       -- studs behind the target (keep below AttackRange)
+    Cooldown      = 0.15,    -- seconds between punches
+    PressG        = true,    -- press the G key while a target is in range
+    GCooldown     = 1.0,     -- seconds between G presses
+    GHoldTime     = 0.05,    -- seconds the G key stays down
+    TeamCheck     = false,   -- true: skip players on your team
+    SkipProtected = true,    -- skip players with a ForceField (also applies to a chosen target)
+    FlySpeed      = 50,      -- studs/s while flying
+    FlyStep       = 10,      -- studs/s added or removed by the +/- buttons
+    StartEnabled  = false,
+}
+
+assert(CONFIG.PunchMode == "click" or CONFIG.PunchMode == "tool", "PunchMode must be 'click' or 'tool'")
+assert(CONFIG.Mode == "glide" or CONFIG.Mode == "walk" or CONFIG.Mode == "snap", "Mode must be 'glide', 'walk' or 'snap'")
+assert(CONFIG.SearchRadius > 0 and CONFIG.AttackRange > 0 and CONFIG.Cooldown > 0
+    and CONFIG.StandOff >= 0 and CONFIG.GCooldown > 0 and CONFIG.GHoldTime >= 0
+    and CONFIG.TeleportSpeed > 0 and CONFIG.LoopInterval > 0 and CONFIG.WalkSpeed >= 0
+    and CONFIG.FlySpeed > 0 and CONFIG.FlyStep > 0, "invalid config")
+
+local player = Players.LocalPlayer
+local enabled = CONFIG.StartEnabled
+local running = true
+local lastPunch = 0
+local lastG = 0
+local glideAcc = 0
+local selectedUserId = nil -- nil = auto-nearest; otherwise the chosen player's UserId
+local connections = {}
+
+local flyEnabled = false
+local flySpeed = CONFIG.FlySpeed
+local upHeld, downHeld = false, false
+
+local speedHum, originalSpeed = nil, nil
+local function restoreSpeed()
+    if speedHum and speedHum.Parent and originalSpeed then speedHum.WalkSpeed = originalSpeed end
+    speedHum, originalSpeed = nil, nil
+end
+
+---------------------------------------------------------------- targeting
+local function rootOf(char) return char and char:FindFirstChild("HumanoidRootPart") end
+
+local function isValidTarget(p)
+    if p == player then return false end
+    if CONFIG.TeamCheck and p.Team ~= nil and p.Team == player.Team then return false end
+    local char = p.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hum and hum.Health > 0 and rootOf(char)) then return false end
+    if CONFIG.SkipProtected and char:FindFirstChildOfClass("ForceField") then return false end
+    return true
+end
+
+local function nearestTarget(origin)
+    local best, bestDist
+    for _, p in ipairs(Players:GetPlayers()) do
+        if isValidTarget(p) then
+            local d = (rootOf(p.Character).Position - origin).Magnitude
+            if d <= CONFIG.SearchRadius and (not bestDist or d < bestDist) then
+                best, bestDist = p, d
+            end
+        end
+    end
+    return best, bestDist
+end
+
+-- A chosen target is never swapped for someone else: if it is dead/absent/protected, the script idles.
+local function resolveTarget(origin)
+    if selectedUserId then
+        local p = Players:GetPlayerByUserId(selectedUserId)
+        if p and isValidTarget(p) then
+            return p, (rootOf(p.Character).Position - origin).Magnitude
+        end
+        return nil
+    end
+    return nearestTarget(origin)
+end
+
+---------------------------------------------------------------- input
+local function punch()
+    if CONFIG.PunchMode == "tool" then
+        local tool = player.Character and player.Character:FindFirstChildOfClass("Tool")
+        if tool then tool:Activate() end
+    else
+        local s = workspace.CurrentCamera.ViewportSize
+        VIM:SendMouseButtonEvent(s.X / 2, s.Y / 2, 0, true, game, 0)
+        task.wait(0.03)
+        VIM:SendMouseButtonEvent(s.X / 2, s.Y / 2, 0, false, game, 0) -- always released
+    end
+end
+
+local function pressG()
+    VIM:SendKeyEvent(true, Enum.KeyCode.G, false, game)
+    task.wait(CONFIG.GHoldTime)
+    VIM:SendKeyEvent(false, Enum.KeyCode.G, false, game) -- always released
+end
+
+---------------------------------------------------------------- hunt loop (per frame)
+table.insert(connections, RunService.Heartbeat:Connect(function(dt)
+    if not (running and enabled) then return end
+
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = rootOf(char)
+    if not (hum and hum.Health > 0 and hrp) then return end
+
+    if CONFIG.Mode == "walk" and CONFIG.WalkSpeed > 0 then
+        if speedHum ~= hum then speedHum, originalSpeed = hum, hum.WalkSpeed end
+        if hum.WalkSpeed ~= CONFIG.WalkSpeed then hum.WalkSpeed = CONFIG.WalkSpeed end
+    end
+
+    local target, dist = resolveTarget(hrp.Position)
+    local tr = target and rootOf(target.Character)
+    if not tr then return end
+
+    local behind = (tr.CFrame * CFrame.new(0, 0, CONFIG.StandOff)).Position -- local +Z is the target's back
+
+    if CONFIG.Mode == "snap" then
+        hrp.CFrame = CFrame.lookAt(behind, Vector3.new(tr.Position.X, behind.Y, tr.Position.Z))
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        dist = CONFIG.StandOff
+    elseif CONFIG.Mode == "glide" then
+        if dist > CONFIG.AttackRange then
+            glideAcc += dt
+            if glideAcc >= CONFIG.LoopInterval then
+                local stepDt = math.min(glideAcc, 0.25) -- cap so a lag spike does not cause a big jump
+                glideAcc = 0
+                local offset = behind - hrp.Position
+                if offset.Magnitude > 0.01 then
+                    local s = math.min(CONFIG.TeleportSpeed * stepDt, offset.Magnitude)
+                    local newPos = hrp.Position + offset.Unit * s
+                    hrp.CFrame = CFrame.lookAt(newPos, Vector3.new(tr.Position.X, newPos.Y, tr.Position.Z))
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                end
+            end
+            dist = (tr.Position - hrp.Position).Magnitude
+        else
+            glideAcc = 0
+            hum:MoveTo(hrp.Position)
+            hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(tr.Position.X, hrp.Position.Y, tr.Position.Z))
+        end
+    else -- walk
+        hum:MoveTo(behind) -- position stays physics-owned, so the server agrees with it
+        dist = (tr.Position - hrp.Position).Magnitude
+        if dist <= CONFIG.AttackRange then
+            hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(tr.Position.X, hrp.Position.Y, tr.Position.Z))
+        end
+    end
+
+    if dist <= CONFIG.AttackRange then
+        local now = os.clock()
+        if now - lastPunch >= CONFIG.Cooldown then
+            lastPunch = now
+            task.spawn(punch) -- punch() yields in "click" mode; keep it off the frame callback
+        end
+        if CONFIG.PressG and now - lastG >= CONFIG.GCooldown then
+            lastG = now
+            task.spawn(pressG)
+        end
+    end
+end))
+
+---------------------------------------------------------------- fly loop (per frame)
+-- Horizontal: your normal move input (thumbstick). Vertical: the up/down buttons in the menu.
+-- Paused while hunting is on, so the two do not fight over position.
+local flyWasActive = false
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    local active = running and flyEnabled and not enabled
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = rootOf(char)
+
+    if active and hum and hum.Health > 0 and hrp then
+        local vert = (upHeld and 1 or 0) - (downHeld and 1 or 0)
+        local vel = hum.MoveDirection * flySpeed + Vector3.new(0, vert * flySpeed, 0)
+        hrp.AssemblyLinearVelocity = vel -- every frame; zero input holds you in the air
+        flyWasActive = true
+    elseif flyWasActive then
+        flyWasActive = false
+        if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
+    end
+end))
+
+---------------------------------------------------------------- menu
+local gui = Instance.new("ScreenGui")
+gui.Name = "HuntPunch"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+gui.Parent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
+
+local function round(obj, r) Instance.new("UICorner", obj).CornerRadius = UDim.new(0, r) end
+
+local box = Instance.new("Frame")
+box.Size = UDim2.fromOffset(170, 0)
+box.AutomaticSize = Enum.AutomaticSize.Y
+box.Position = UDim2.fromOffset(12, 70)
+box.BackgroundTransparency = 1
+box.BorderSizePixel = 0
+box.Parent = gui
+local boxLayout = Instance.new("UIListLayout")
+boxLayout.Padding = UDim.new(0, 4)
+boxLayout.SortOrder = Enum.SortOrder.LayoutOrder
+boxLayout.Parent = box
+
+local handle = Instance.new("TextLabel")
+handle.LayoutOrder = 1
+handle.Size = UDim2.new(1, 0, 0, 24)
+handle.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+handle.BackgroundTransparency = 0.1
+handle.BorderSizePixel = 0
+handle.Font = Enum.Font.GothamMedium
+handle.TextSize = 12
+handle.TextColor3 = Color3.fromRGB(170, 170, 180)
+handle.Text = "⠿  ล่า  (ลากตรงนี้)"
+handle.Parent = box
+round(handle, 10)
+
+local function makeButton(order, parent, size)
+    local b = Instance.new("TextButton")
+    b.LayoutOrder = order
+    b.Size = size or UDim2.new(1, 0, 0, 32)
+    b.Font = Enum.Font.GothamMedium
+    b.TextSize = 13
+    b.TextColor3 = Color3.fromRGB(235, 235, 240)
+    b.TextTruncate = Enum.TextTruncate.AtEnd
+    b.BackgroundColor3 = Color3.fromRGB(40, 40, 46)
+    b.BorderSizePixel = 0
+    b.AutoButtonColor = true
+    b.Parent = parent or box
+    round(b, 10)
+    return b
+end
+
+local toggleBtn = makeButton(2)
+local targetBtn = makeButton(3)
+
+local list = Instance.new("ScrollingFrame")
+list.LayoutOrder = 4
+list.Size = UDim2.new(1, 0, 0, 190)
+list.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+list.BackgroundTransparency = 0.1
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 3
+list.CanvasSize = UDim2.new()
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.Visible = false
+list.Parent = box
+round(list, 10)
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 4)
+listLayout.Parent = list
+local pad = Instance.new("UIPadding")
+pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 6), UDim.new(0, 6)
+pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 6)
+pad.Parent = list
+
+-- fly section
+local flyBtn = makeButton(5)
+
+local function makeRow(order)
+    local r = Instance.new("Frame")
+    r.LayoutOrder = order
+    r.Size = UDim2.new(1, 0, 0, 32)
+    r.BackgroundTransparency = 1
+    r.Parent = box
+    local l = Instance.new("UIListLayout")
+    l.FillDirection = Enum.FillDirection.Horizontal
+    l.Padding = UDim.new(0, 4)
+    l.Parent = r
+    return r
+end
+
+local vertRow = makeRow(6)
+local upBtn = makeButton(1, vertRow, UDim2.new(0.5, -2, 1, 0))
+local downBtn = makeButton(2, vertRow, UDim2.new(0.5, -2, 1, 0))
+upBtn.Text, downBtn.Text = "ขึ้น ▲", "ลง ▼"
+
+local speedRow = makeRow(7)
+local slowBtn = makeButton(1, speedRow, UDim2.new(0.25, -3, 1, 0))
+local speedLabel = Instance.new("TextLabel")
+speedLabel.LayoutOrder = 2
+speedLabel.Size = UDim2.new(0.5, -2, 1, 0)
+speedLabel.BackgroundTransparency = 1
+speedLabel.Font = Enum.Font.GothamMedium
+speedLabel.TextSize = 12
+speedLabel.TextColor3 = Color3.fromRGB(235, 235, 240)
+speedLabel.Parent = speedRow
+local fastBtn = makeButton(3, speedRow, UDim2.new(0.25, -3, 1, 0))
+slowBtn.Text, fastBtn.Text = "-", "+"
+
+-- dragging (mouse and touch), handle only
+local dragging, dragStart, startPos, dragInput = false, nil, nil, nil
+table.insert(connections, handle.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging, dragStart, startPos, dragInput = true, input.Position, box.Position, input
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end))
+
+table.insert(connections, UIS.InputChanged:Connect(function(input)
+    local moving = input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput
+    if dragging and moving then
+        local d = input.Position - dragStart
+        local view = gui.AbsoluteSize
+        local x = math.clamp(startPos.X.Offset + d.X, 0, math.max(0, view.X - box.AbsoluteSize.X))
+        local y = math.clamp(startPos.Y.Offset + d.Y, 0, math.max(0, view.Y - 40)) -- keep the handle on screen
+        box.Position = UDim2.fromOffset(x, y)
+    end
+end))
+
+-- hold-to-move buttons for flying up/down
+local function bindHold(btn, setter)
+    table.insert(connections, btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            setter(true)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then setter(false) end
+            end)
+        end
+    end))
+end
+bindHold(upBtn, function(v) upHeld = v end)
+bindHold(downBtn, function(v) downHeld = v end)
+
+local function selectedLabel()
+    if not selectedUserId then return "เป้าหมาย: ใกล้สุด" end
+    local p = Players:GetPlayerByUserId(selectedUserId)
+    return "เป้าหมาย: " .. (p and p.DisplayName or "ออกไปแล้ว")
+end
+
+local function renderButtons()
+    toggleBtn.Text = enabled and "ล่า: เปิด" or "ล่า: ปิด"
+    toggleBtn.BackgroundColor3 = enabled and Color3.fromRGB(60, 160, 100) or Color3.fromRGB(40, 40, 46)
+    targetBtn.Text = selectedLabel()
+    flyBtn.Text = flyEnabled and "บิน: เปิด" or "บิน: ปิด"
+    flyBtn.BackgroundColor3 = flyEnabled and Color3.fromRGB(60, 120, 190) or Color3.fromRGB(40, 40, 46)
+    speedLabel.Text = ("ความเร็ว %d"):format(flySpeed)
+end
+
+local function addRow(text, userId)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, 0, 0, 28)
+    b.Font = Enum.Font.Gotham
+    b.TextSize = 12
+    b.TextColor3 = Color3.fromRGB(235, 235, 240)
+    b.TextTruncate = Enum.TextTruncate.AtEnd
+    b.BorderSizePixel = 0
+    b.BackgroundColor3 = (selectedUserId == userId) and Color3.fromRGB(60, 160, 100) or Color3.fromRGB(44, 44, 52)
+    b.Text = text
+    b.Parent = list
+    round(b, 8)
+    b.Activated:Connect(function()
+        selectedUserId = userId
+        list.Visible = false
+        renderButtons()
+    end)
+end
+
+local function rebuildList()
+    for _, c in ipairs(list:GetChildren()) do
+        if c:IsA("TextButton") then c:Destroy() end
+    end
+    addRow("ใกล้สุด (อัตโนมัติ)", nil)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then addRow(p.DisplayName .. " (@" .. p.Name .. ")", p.UserId) end
+    end
+    renderButtons()
+end
+
+table.insert(connections, toggleBtn.Activated:Connect(function()
+    enabled = not enabled
+    if not enabled then
+        restoreSpeed()
+        glideAcc = 0
+        local c = player.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        local r = rootOf(c)
+        if h and r then h:MoveTo(r.Position) end -- stop walking
+    end
+    renderButtons()
+end))
+
+table.insert(connections, targetBtn.Activated:Connect(function()
+    list.Visible = not list.Visible
+    if list.Visible then rebuildList() end
+end))
+
+table.insert(connections, flyBtn.Activated:Connect(function()
+    flyEnabled = not flyEnabled
+    upHeld, downHeld = false, false
+    renderButtons()
+end))
+
+table.insert(connections, slowBtn.Activated:Connect(function()
+    flySpeed = math.max(CONFIG.FlyStep, flySpeed - CONFIG.FlyStep)
+    renderButtons()
+end))
+
+table.insert(connections, fastBtn.Activated:Connect(function()
+    flySpeed = math.min(500, flySpeed + CONFIG.FlyStep)
+    renderButtons()
+end))
+
+table.insert(connections, Players.PlayerAdded:Connect(function()
+    if list.Visible then rebuildList() end
+end))
+
+table.insert(connections, Players.PlayerRemoving:Connect(function(p)
+    if p.UserId == selectedUserId then selectedUserId = nil end -- chosen player left: back to auto-nearest
+    task.defer(function()
+        if list.Visible then rebuildList() else renderButtons() end
+    end)
+end))
+
+renderButtons()
+
+shared.StopHunt = function()
+    running = false
+    enabled = false
+    flyEnabled = false
+    restoreSpeed()
+    for _, c in ipairs(connections) do c:Disconnect() end
+    local hrp = rootOf(player.Character)
+    if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
+    pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.G, false, game) end) -- never leave G held
+    gui:Destroy()
+end
